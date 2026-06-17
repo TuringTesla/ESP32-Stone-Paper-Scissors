@@ -1,0 +1,667 @@
+/*
+  ESP32 ROCK PAPER SCISSORS AI GAME - HTTPS VERSION
+  - Serves page over HTTPS with a self-signed cert so getUserMedia()
+    works on mobile browsers without flags.
+  - Browser will show "Not secure / Your connection isn't private" warning
+    -> click "Advanced" -> "Proceed anyway" (one time, per device).
+  - Uses CONNECTING DEVICE'S camera + Teachable Machine (TensorFlow.js)
+  - ESP32 handles: WiFi, HTTPS web server, LCD, Servo, Button, Game Logic
+*/
+
+#include <WiFi.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <ESP32Servo.h>
+#include "esp_https_server.h"
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo gameServo;
+
+const char* ssid = "";
+const char* password = "";
+
+#define BUTTON_PIN 13
+#define SERVO_PIN 12
+#define BUZZER_PIN 27
+
+String userChoice = "";
+String espChoice = "";
+
+bool gameStarted = false;
+bool canPredict = false;
+
+// IP/URL display state
+bool showingIP = false;
+String ipDisplayString = "";
+int ipScrollPos = 0;
+unsigned long lastScrollTime = 0;
+const unsigned long SCROLL_INTERVAL = 400; // ms per scroll step
+
+httpd_handle_t server = NULL;
+
+// ---------------------------------------------------------------
+// Self-signed certificate + private key (PEM format)
+// Generated for CN=esp32.local, valid 10 years.
+// Browser will warn "not secure" - user must click "Proceed anyway".
+// ---------------------------------------------------------------
+extern const uint8_t cacert_pem_start[] asm("_binary_cacert_pem_start");
+extern const uint8_t cacert_pem_end[]   asm("_binary_cacert_pem_end");
+extern const uint8_t prvtkey_pem_start[] asm("_binary_prvtkey_pem_start");
+extern const uint8_t prvtkey_pem_end[]   asm("_binary_prvtkey_pem_end");
+
+// NOTE: The above asm() binary-embedding approach requires the cert/key
+// files to be placed in the sketch folder and registered via
+// EMBED_TXTFILES in CMakeLists (ESP-IDF component build). Arduino IDE
+// does NOT support this directly. Instead, we embed as C strings below.
+
+static const char SERVER_CERT[] PROGMEM = R"CERT(
+-----BEGIN CERTIFICATE-----
+MIIDDTCCAfWgAwIBAgIUCOXw1rMyU/wcJEVnt7tvF2a07eYwDQYJKoZIhvcNAQEL
+BQAwFjEUMBIGA1UEAwwLZXNwMzIubG9jYWwwHhcNMjYwNjE1MDUwMzM4WhcNMzYw
+NjEyMDUwMzM4WjAWMRQwEgYDVQQDDAtlc3AzMi5sb2NhbDCCASIwDQYJKoZIhvcN
+AQEBBQADggEPADCCAQoCggEBALnN8uT7HmU9eFEhzQ5SkHANK5X9je7upugOIUxa
+8dcFNDh9fjcdQXKm+AUyv5BcrV1mG2gOrZNawohYIUZLTyq/GenHj3mIdp1V15fd
+pkMp+bzMARd5QMcon7ghn8HsJY8fPZIgGyNUjTIhktVr0KOTMM4qjb6SvrSoSTxu
+eAVEKXfTyqMdjIuajnAS+NTyW7m33zqybqsmHkF65P1U1hFomD6/72YJEKRR9Brc
+lf61aLqnZcXV7CVJpnnXg/FO0a1hd0EgnvWAKRNOiEEJXq9X5kuBUApxw6p9DyF2
+F/w8dMnvuGEzmUAnZSN7zzhHVhkpwQ1UNhJF12WaNe2F3m0CAwEAAaNTMFEwHQYD
+VR0OBBYEFKKUsdCLsgOzAfbVu61wjrrr0OrBMB8GA1UdIwQYMBaAFKKUsdCLsgOz
+AfbVu61wjrrr0OrBMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEB
+AB+RGnidCEzgbswEcTxlAZjT904qitamQeSd5vur8FBfrYGja8236w0XQIFBEbdQ
+FV8eiOf3n1p/DXGOnL5EZ4EtulLNQ0H1yFJ473R9P8b57k0pzFWkCVOniRoEMCm5
+FDAO5RkCWQERQR26WlIdtrMXtdjBTt/9uOww6eI0tW7f6nR30raPoPs3RJjNhPeg
+4C7WLOAVz96e+n/Qp94oKHw9rKmbi8FlxEP46zFCdxvwDCMoq8cpOta0FxtLR3JF
+GrRTHhcOXcGHyQvowi0p/oQe4GZLrk3dz2ROybFaTiXfXCNIxtRxji56cPtPTgAL
+vNFYy8M6tPxluaMNMtOu55M=
+-----END CERTIFICATE-----
+)CERT";
+
+static const char SERVER_KEY[] PROGMEM = R"KEY(
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC5zfLk+x5lPXhR
+Ic0OUpBwDSuV/Y3u7qboDiFMWvHXBTQ4fX43HUFypvgFMr+QXK1dZhtoDq2TWsKI
+WCFGS08qvxnpx495iHadVdeX3aZDKfm8zAEXeUDHKJ+4IZ/B7CWPHz2SIBsjVI0y
+IZLVa9CjkzDOKo2+kr60qEk8bngFRCl308qjHYyLmo5wEvjU8lu5t986sm6rJh5B
+euT9VNYRaJg+v+9mCRCkUfQa3JX+tWi6p2XF1ewlSaZ514PxTtGtYXdBIJ71gCkT
+TohBCV6vV+ZLgVAKccOqfQ8hdhf8PHTJ77hhM5lAJ2Uje884R1YZKcENVDYSRddl
+mjXthd5tAgMBAAECggEAGGRQhD3xNhI1RtVcoYo2OveHpsekB99dmu4r8eWohPVC
+bz4OQTb+fgosWiZY3p9EBRRf+a+fms4Z5qNHLv649GAlCzsu+yHujGYWCPJInt2W
+UvInHIlG9z4+hYIogmE5ZwoPX60GUwOJC7E7oPfn6mlqyU3t0Lxb+8Rx5NSNvgcE
+9LlTXfAFzOahnXJkvPeq8N5K+5DG1oB2hbHQ8AOFPGyDtkdPoQlpZPybttTjV/KK
+2hFozpjm1fFsk5QiztFgBmzSq4F7IAA8TD95+kvdf/FpCQWef4e9uXkgCQpNrwnk
+eQDDEKVZN/lsl+WpDi+0O7ZQaiUW+peG5P7/gj6pQwKBgQDcD/ZYuHWcMz6QIdIn
+cGj2R59XfqvyIY2bVGYP2P596rEgAy85qUYyBMKFwTscKfal5pHUR/Ek/rZ5EnKp
+l75nI78/7ShLQGikhjKW9gp6lSpd2xr7aq/mIYV5WM09cAJY5a9kPtcn0Pao7Yg8
+d31qq8K4vrqwNwKAMOk1VrqiTwKBgQDYJcjw3COBcwWsNVkEtb3m/AULfsvINj36
+6OfS3ueK/WiomysgwcYV0ovD4jRnC6HcFmLgW6s33lYLYOp1Lt/phkLNhey7v1jD
+KCvANBLoVU3sG0eulbj9nqnKHlhI02J089I7XZtGiEy0BLqE0TiJmCUEN4Y5DXXK
+jTtKQYowgwKBgQDN4P0m+cPGU8bnT0zuauM37b/sOm0hRTTXKjml/+vv357AhVos
+RuqOJxfZzPLBIZ1IjpLGGFxJsScD1DeD5JxUoAPwCa8V3/dGXOp9g0hAcMdHMZJn
+vuM7mQbnhSXWobEAfDn/vi7KaFwrpLY9Y8jpADJXZtD/xSdIyPmVVkObTwKBgE0y
+2ZzlEy1V1o3WE/AxtRy9oFOlusTMUsC91KalBE/JCEtH+FRfwQ7kPxT8QrkXF31S
+5Ye6VeHDYDn6KGMoFcMDN/LNxWqdAefZ/h5MuwAOD6GncKezQ/oZZA0TX3bLQNwC
+hXC8kwvS/IpDMhbj3uyN0ZK6/g58dzibzrRLyj5fAoGBAIesYijTUe1hqR83SdJx
+Q6y0CT4XeTtbVYOmU+cvkPHVQEwTKx6BuDmIWIioboVWftJoi4F9+F9pVbYC3/Vy
+orJmsyWGemvtVPa7nRECRjYpYNYAKrqMzmcCQLlfE8QuoUrGOTdqKSs+LSFe7t7U
+W2yd5k6pMzv6gRI8IciTM8lt
+-----END PRIVATE KEY-----
+)KEY";
+
+// ---------------------------------------------------------------
+// Buzzer sound effects (passive buzzer, tone() on BUZZER_PIN)
+// ---------------------------------------------------------------
+
+// "Ready, Stone, Paper, Scissors, Show" countdown style: beep, beep, beep, beeeep
+void playCountdownBeep() {
+  tone(BUZZER_PIN, 1000, 150);
+  delay(150);
+  noTone(BUZZER_PIN);
+}
+
+void playFinalBeep() {
+  tone(BUZZER_PIN, 1200, 500);
+  delay(500);
+  noTone(BUZZER_PIN);
+}
+
+// Fun, jolly ascending tune for a win
+void playWinSound() {
+  int melody[] = { 523, 659, 784, 1046 }; // C5, E5, G5, C6
+  int durations[] = { 120, 120, 120, 250 };
+
+  for (int i = 0; i < 4; i++) {
+    tone(BUZZER_PIN, melody[i], durations[i]);
+    delay(durations[i] + 30);
+  }
+  noTone(BUZZER_PIN);
+}
+
+// Descending "sad trombone" style tune for a loss
+void playLoseSound() {
+  int melody[] = { 392, 349, 311, 261 }; // G4, F4, Eb4, C4
+  int durations[] = { 200, 200, 200, 400 };
+
+  for (int i = 0; i < 4; i++) {
+    tone(BUZZER_PIN, melody[i], durations[i]);
+    delay(durations[i] + 30);
+  }
+  noTone(BUZZER_PIN);
+}
+
+// Neutral tone for a draw
+void playDrawSound() {
+  tone(BUZZER_PIN, 440, 300);
+  delay(300);
+  noTone(BUZZER_PIN);
+  tone(BUZZER_PIN, 440, 300);
+  delay(300);
+  noTone(BUZZER_PIN);
+}
+
+String getWinner(String user, String esp) {
+  user.toLowerCase();
+  esp.toLowerCase();
+
+  if (user == esp) {
+    Serial.println("DRAW");
+    return "Draw";
+  }
+  else if (user == "stone" && esp == "scissors") {
+    Serial.println("VICTORY");
+    return "You Win";
+  }
+  else if (user == "paper" && esp == "stone") {
+    Serial.println("VICTORY");
+    return "You Win";
+  }
+  else if (user == "scissors" && esp == "paper") {
+    Serial.println("VICTORY");
+    return "You Win";
+  }
+  else {
+    Serial.println("LOST");
+    return "ESP Wins";
+  }
+}
+
+void startGame() {
+
+  gameStarted = true;
+  canPredict = false;
+
+  lcd.clear();
+  lcd.print("Ready");
+  Serial.println("Ready");
+  delay(1000);
+
+  lcd.clear();
+  lcd.print("Stone");
+  Serial.println("Stone");
+  playCountdownBeep();   // beep
+  delay(550);            // remaining time to total 700ms
+
+  lcd.clear();
+  lcd.print("Paper");
+  Serial.println("Paper");
+  playCountdownBeep();   // beep
+  delay(550);
+
+  lcd.clear();
+  lcd.print("Scissors");
+  Serial.println("Scissors");
+  playCountdownBeep();   // beep
+  delay(550);
+
+  lcd.clear();
+  lcd.print("Show Hand");
+  Serial.println("Show Hand");
+  playFinalBeep();        // beeeep (longer tone)
+
+  int r = random(0, 3);
+
+  if (r == 0) {
+    espChoice = "stone";
+    gameServo.write(0);
+  }
+
+  if (r == 1) {
+    espChoice = "paper";
+    gameServo.write(180);
+  }
+
+  if (r == 2) {
+    espChoice = "scissors";
+    gameServo.write(90);
+  }
+
+  Serial.print("ESP Choice: ");
+  Serial.println(espChoice);
+
+  canPredict = true;
+}
+
+// ---------------------------------------------------------------
+// Web page: uses the BROWSER'S camera (getUserMedia) + Teachable Machine
+// ---------------------------------------------------------------
+static const char PROGMEM INDEX_HTML[] = R"rawliteral(
+
+<!doctype html>
+<html>
+<head>
+
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+
+<title>ESP32 Rock Paper Scissors - Device Camera</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+
+<style>
+body{
+font-family:Arial;
+background:#181818;
+color:white;
+text-align:center;
+}
+
+video, canvas{
+width:90%;
+max-width:480px;
+border-radius:10px;
+}
+
+#result{
+font-size:24px;
+margin-top:20px;
+color:#00ff88;
+}
+
+button{
+padding:10px 20px;
+font-size:18px;
+margin:10px;
+}
+</style>
+
+</head>
+
+<body>
+
+<h2>ESP32 AI Rock Paper Scissors</h2>
+<p>Using your device's camera (HTTPS)</p>
+
+<video id="webcam" autoplay playsinline muted></video>
+<canvas id="canvas" style="display:none;"></canvas>
+
+<br>
+
+<button id="startBtn" onclick="startWebcam()">Start Camera</button>
+<button id="switchBtn" onclick="switchCamera()">Switch Camera</button>
+
+<div id="result">Loading model...</div>
+
+<script>
+
+const modelURL = " ";
+
+let model;
+let video = document.getElementById("webcam");
+let canvas = document.getElementById("canvas");
+let ctx = canvas.getContext("2d");
+let running = false;
+let currentStream = null;
+let useFrontCamera = false; // false = environment (back), true = user (front)
+
+async function loadModel(){
+  model = await tmImage.load(
+    modelURL + "model.json",
+    modelURL + "metadata.json"
+  );
+  document.getElementById("result").innerHTML = "Model Loaded - Press Start Camera";
+}
+
+async function startCameraStream(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    document.getElementById("result").innerHTML =
+      "getUserMedia unavailable. Make sure you accepted the HTTPS security warning for this page.";
+    return;
+  }
+
+  // Stop any existing stream before starting a new one
+  if (currentStream) {
+    currentStream.getTracks().forEach(track => track.stop());
+    currentStream = null;
+  }
+
+  const constraints = {
+    video: { facingMode: useFrontCamera ? "user" : "environment" },
+    audio: false
+  };
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    currentStream = stream;
+    video.srcObject = stream;
+
+    video.onloadedmetadata = () => {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      if(!running){
+        running = true;
+        predictLoop();
+      }
+    };
+  } catch (err) {
+    // Fallback: some devices don't support facingMode "user"/"environment"
+    // properly (e.g. laptops with one camera). Retry without facingMode.
+    try {
+      const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      currentStream = fallbackStream;
+      video.srcObject = fallbackStream;
+      video.onloadedmetadata = () => {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        if(!running){
+          running = true;
+          predictLoop();
+        }
+      };
+    } catch (err2) {
+      document.getElementById("result").innerHTML = "Camera error: " + err2;
+    }
+  }
+}
+
+async function startWebcam(){
+  startCameraStream();
+}
+
+async function switchCamera(){
+  useFrontCamera = !useFrontCamera;
+  await startCameraStream();
+}
+
+async function predictLoop(){
+  if(!model){
+    setTimeout(predictLoop, 300);
+    return;
+  }
+
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  const prediction = await model.predict(canvas);
+
+  let best = prediction[0];
+  for(let i=1;i<prediction.length;i++){
+    if(prediction[i].probability > best.probability)
+      best = prediction[i];
+  }
+
+  document.getElementById("result").innerHTML =
+    best.className + " : " + (best.probability*100).toFixed(1) + "%";
+
+  // send result label to ESP32 (relative path, stays on HTTPS origin)
+  fetch(location.origin + "/result?label=" + best.className)
+    .catch(e => console.log("send error", e));
+
+  setTimeout(predictLoop, 300);
+}
+
+loadModel();
+
+</script>
+
+</body>
+</html>
+
+)rawliteral";
+
+// ---------------------------------------------------------------
+// HTTP Handlers
+// ---------------------------------------------------------------
+
+static esp_err_t index_handler(httpd_req_t *req){
+  httpd_resp_set_type(req, "text/html");
+  return httpd_resp_send(req, (const char *)INDEX_HTML, strlen(INDEX_HTML));
+}
+
+static esp_err_t result_handler(httpd_req_t *req) {
+
+  char* buf;
+  size_t buf_len;
+
+  buf_len = httpd_req_get_url_query_len(req) + 1;
+
+  if (buf_len > 1) {
+
+    buf = (char*)malloc(buf_len);
+
+    if (httpd_req_get_url_query_str(req, buf, buf_len) == ESP_OK) {
+
+      char label[32];
+
+      if (httpd_query_key_value(buf, "label", label, sizeof(label)) == ESP_OK) {
+
+        if (gameStarted && canPredict) {
+
+          userChoice = String(label);
+          userChoice.toLowerCase();
+
+          if (userChoice == "noone") {
+            userChoice = "stone";
+          }
+
+          Serial.print("User: ");
+          Serial.println(userChoice);
+
+          Serial.print("ESP: ");
+          Serial.println(espChoice);
+
+          canPredict = false;
+
+          String winner = getWinner(userChoice, espChoice);
+
+          Serial.println(winner);
+
+          lcd.clear();
+
+          lcd.setCursor(0, 0);
+          lcd.print(userChoice);
+          lcd.print(" vs ");
+          lcd.print(espChoice);
+
+          lcd.setCursor(0, 1);
+          lcd.print(winner);
+
+          if (winner == "You Win") {
+            playWinSound();
+          } else if (winner == "ESP Wins") {
+            playLoseSound();
+          } else {
+            playDrawSound();
+          }
+
+          delay(4000);
+
+          lcd.clear();
+          lcd.print("Press Switch");
+
+          lcd.setCursor(0, 1);
+          lcd.print("To Start");
+
+          gameStarted = false;
+        }
+      }
+    }
+
+    free(buf);
+  }
+
+  // CORS header in case page is opened from a different origin
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_send(req, NULL, 0);
+
+  return ESP_OK;
+}
+
+// ---------------------------------------------------------------
+// HTTPS Server start (ESP32 Arduino core 3.x: esp_https_server.h)
+// ---------------------------------------------------------------
+void startWebServer() {
+
+  httpd_ssl_config_t conf = HTTPD_SSL_CONFIG_DEFAULT();
+
+  // Cert/key must be passed as pointer + length (including null terminator)
+  conf.servercert = (const uint8_t*)SERVER_CERT;
+  conf.servercert_len = sizeof(SERVER_CERT);
+
+  conf.prvtkey_pem = (const uint8_t*)SERVER_KEY;
+  conf.prvtkey_len = sizeof(SERVER_KEY);
+
+  conf.httpd.max_uri_handlers = 4;
+
+  esp_err_t ret = httpd_ssl_start(&server, &conf);
+
+  if (ret != ESP_OK) {
+    Serial.printf("Error starting HTTPS server: %d\n", ret);
+    return;
+  }
+
+  httpd_uri_t index_uri = {
+    .uri = "/",
+    .method = HTTP_GET,
+    .handler = index_handler,
+    .user_ctx = NULL
+  };
+
+  httpd_uri_t result_uri = {
+    .uri = "/result",
+    .method = HTTP_GET,
+    .handler = result_handler,
+    .user_ctx = NULL
+  };
+
+  httpd_register_uri_handler(server, &index_uri);
+  httpd_register_uri_handler(server, &result_uri);
+
+  Serial.println("HTTPS server started");
+}
+
+// ---------------------------------------------------------------
+// Setup / Loop
+// ---------------------------------------------------------------
+
+void setup() {
+
+  Serial.begin(115200);
+
+  randomSeed(millis());
+
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  gameServo.attach(SERVO_PIN);
+  gameServo.write(0);
+
+  Wire.begin(14, 15); // adjust SDA/SCL pins for your ESP32 board
+
+  lcd.init();
+  lcd.backlight();
+  lcd.clear();
+  lcd.print("Starting...");
+
+  WiFi.begin(ssid, password);
+
+  lcd.clear();
+  lcd.print("Connecting");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+
+  String fullURL = "https://" + WiFi.localIP().toString() + "/";
+
+  Serial.println(fullURL);
+
+  startWebServer();
+
+  // Show full URL on LCD until button is pressed.
+  // Scroll it since it's longer than 16 chars.
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Open in browser:");
+
+  showingIP = true;
+  ipScrollPos = 0;
+  ipDisplayString = fullURL;
+}
+
+void loop() {
+
+  // While showing the connection URL, scroll it on line 2 and
+  // wait for the button before moving to the game-ready screen.
+  if (showingIP) {
+
+    unsigned long now = millis();
+
+    if (now - lastScrollTime >= SCROLL_INTERVAL) {
+      lastScrollTime = now;
+
+      lcd.setCursor(0, 1);
+
+      int len = ipDisplayString.length();
+
+      if (len <= 16) {
+        // Fits without scrolling
+        lcd.print(ipDisplayString);
+        for (int i = len; i < 16; i++) lcd.print(' ');
+      } else {
+        // Build a 16-char window, wrapping around with spacing
+        String padded = ipDisplayString + "    "; // gap before repeat
+        int paddedLen = padded.length();
+
+        String window = "";
+        for (int i = 0; i < 16; i++) {
+          window += padded[(ipScrollPos + i) % paddedLen];
+        }
+
+        lcd.print(window);
+
+        ipScrollPos = (ipScrollPos + 1) % paddedLen;
+      }
+    }
+
+    // Check button to exit IP screen and go to game-ready state
+    if (digitalRead(BUTTON_PIN) == HIGH) {
+      delay(300); // debounce
+
+      showingIP = false;
+
+      lcd.clear();
+      lcd.print("Press Switch");
+
+      lcd.setCursor(0, 1);
+      lcd.print("To Start");
+    }
+
+
+    return; // skip game logic while IP screen is active
+  }
+
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == '1') {
+      if (!gameStarted) {
+        startGame();
+      }
+    }
+  }
+
+  if (digitalRead(BUTTON_PIN) == HIGH) {
+    delay(300);
+    if (!gameStarted) {
+      startGame();
+    }
+  }
+}
